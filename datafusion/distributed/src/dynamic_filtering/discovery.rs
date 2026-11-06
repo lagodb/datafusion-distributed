@@ -17,7 +17,7 @@ pub(crate) struct DiscoveredDynamicFilterProducer {
 }
 
 /// A dynamic-filter consumer discovered in an execution plan.
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub(crate) struct DiscoveredDynamicFilter {
     pub(crate) id: u64,
     pub(crate) expression: Arc<DynamicFilterPhysicalExpr>,
