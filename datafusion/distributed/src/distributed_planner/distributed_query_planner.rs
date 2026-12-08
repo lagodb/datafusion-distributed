@@ -1,7 +1,7 @@
 use crate::common::TreeNodeExt;
 use crate::distributed_planner::blacklisted_nodes::contains_blacklisted_node;
 use crate::distributed_planner::inject_network_boundaries::{
-    CardinalityBasedNetworkBoundaryBuilder, inject_network_boundaries,
+    CardinalityBasedNetworkBoundaryBuilder, inject_network_boundaries_with_head_tasks,
 };
 use crate::distributed_planner::insert_broadcast::insert_broadcast_execs;
 use crate::distributed_planner::insert_children_isolator_union::insert_children_isolator_unions;
@@ -47,8 +47,9 @@ use std::sync::Arc;
 ///    `SortPreservingMergeExec`).
 ///
 /// 3. **Boundary preparation.** [prepare_network_boundaries] readies each injected boundary
-///    for execution: elides ones that aren't actually needed and finalises the survivors. If
-///    no boundary survives, this function returns `None`.
+///    for execution: elides ones that aren't actually needed and finalises the survivors, and
+///    moves a head holding a worker-only leaf into a worker stage with its planned task count.
+///    If no boundary survives, the original plan is returned undistributed.
 ///
 /// 4. **Shuffle-volume optimization.** [partial_reduce_below_network_shuffles] inserts partial
 ///    aggregation nodes underneath hash shuffles where it can, so less data crosses the network.
@@ -131,7 +132,7 @@ pub fn create_distributed_plan(
                 }
             })?;
             // Ensure the stages in the plan have nice unique identifiers.
-            let plan = prepare_network_boundaries(scaled.data)?;
+            let plan = prepare_network_boundaries(scaled.data, 1)?;
             if !plan.exists(|plan| Ok(plan.is_network_boundary()))? {
                 return Ok(plan);
             }
@@ -157,10 +158,14 @@ pub fn create_distributed_plan(
         }
 
         // Compute per-node task counts and inject `Network*Exec` nodes at the stage boundaries.
-        plan = inject_network_boundaries(plan, CardinalityBasedNetworkBoundaryBuilder, session_cfg)
-            .await?;
+        let (plan, head_tasks) = inject_network_boundaries_with_head_tasks(
+            plan,
+            CardinalityBasedNetworkBoundaryBuilder,
+            session_cfg,
+        )
+        .await?;
 
-        plan = prepare_network_boundaries(plan)?;
+        let plan = prepare_network_boundaries(plan, head_tasks)?;
         if !plan.exists(|plan| Ok(plan.is_network_boundary()))? {
             return Ok(original_plan);
         }

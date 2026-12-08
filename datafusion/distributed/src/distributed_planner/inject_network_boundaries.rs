@@ -23,7 +23,7 @@ use datafusion::physical_plan::joins::{
 use datafusion::physical_plan::repartition::RepartitionExec;
 use datafusion::physical_plan::sorts::sort_preserving_merge::SortPreservingMergeExec;
 use datafusion::physical_plan::{
-    ChildrenPropertiesMode, ExecutionPlan, PlanProperties, ReplaceChildrenOptions,
+    ChildrenPropertiesMode, Distribution, ExecutionPlan, PlanProperties, ReplaceChildrenOptions,
 };
 use datafusion::prelude::SessionConfig;
 use std::any::TypeId;
@@ -148,6 +148,18 @@ pub(crate) async fn inject_network_boundaries(
     nb_builder: impl NetworkBoundaryBuilder + Send + Sync,
     session_cfg: &SessionConfig,
 ) -> Result<Arc<dyn ExecutionPlan>> {
+    Ok(
+        inject_network_boundaries_with_head_tasks(plan, nb_builder, session_cfg)
+            .await?
+            .0,
+    )
+}
+
+pub(crate) async fn inject_network_boundaries_with_head_tasks(
+    plan: Arc<dyn ExecutionPlan>,
+    nb_builder: impl NetworkBoundaryBuilder + Send + Sync,
+    session_cfg: &SessionConfig,
+) -> Result<(Arc<dyn ExecutionPlan>, usize)> {
     let ctx = InjectNetworkBoundaryContext {
         cfg: session_cfg,
         d_cfg: DistributedConfig::from_session_config(session_cfg)?,
@@ -158,7 +170,9 @@ pub(crate) async fn inject_network_boundaries(
         stage_id: &AtomicUsize::new(1),
     };
 
-    _inject_network_boundaries(plan, None, &ctx).await
+    let plan = _inject_network_boundaries(plan, None, &ctx).await?;
+    let head_tasks = ctx.task_count(&plan)?.as_usize();
+    Ok((plan, head_tasks))
 }
 
 type ConcurrentHashMap<K, V> = Mutex<HashMap<K, V>>;
@@ -225,6 +239,76 @@ impl<'a> InjectNetworkBoundaryContext<'a> {
 /// so casting it to `usize` is safe and makes the key `Send + Sync`.
 fn plan_ptr_key(plan: &Arc<dyn ExecutionPlan>) -> usize {
     Arc::as_ptr(plan) as *const () as usize
+}
+
+fn requires_single_task(
+    plan: &Arc<dyn ExecutionPlan>,
+    processed_children: &[Arc<dyn ExecutionPlan>],
+) -> bool {
+    let requirements = plan.input_distribution_requirements();
+    let allow_subset = !requirements.is_co_partitioned();
+    requirements
+        .per_child_distributions()
+        .zip(processed_children)
+        .any(|(dist, child)| {
+            #[expect(
+                deprecated,
+                reason = "HashPartitioned is accepted during the KeyPartitioned migration"
+            )]
+            match dist {
+                Distribution::UnspecifiedDistribution => false,
+                Distribution::SinglePartition => {
+                    !child.is::<CoalescePartitionsExec>() && !child.is::<SortPreservingMergeExec>()
+                }
+                Distribution::KeyPartitioned(_) | Distribution::HashPartitioned(_) => {
+                    !satisfies_multi_task_key_distribution(child, dist, allow_subset)
+                }
+            }
+        })
+}
+
+fn satisfies_multi_task_key_distribution(
+    child: &Arc<dyn ExecutionPlan>,
+    required: &Distribution,
+    allow_subset: bool,
+) -> bool {
+    let partitioning = child.properties().output_partitioning();
+    if partitioning.partition_count() > 1 {
+        // DataFusion did not use its `partition_count == 1` shortcut, so its distribution
+        // enforcement has already validated Hash/Range key partitioning and co-partitioning.
+        return true;
+    }
+    // With a single partition, DataFusion treats any partitioning as satisfying key
+    // requirements. Only a stage-local NetworkShuffleExec with matching hash keys actually
+    // distributes keys across multiple tasks.
+    let Partitioning::Hash(exprs, _) = partitioning else {
+        return false;
+    };
+    if !stage_has_network_shuffle(child) {
+        return false;
+    }
+    Partitioning::Hash(exprs.clone(), 2)
+        .satisfaction(
+            required,
+            child.properties().equivalence_properties(),
+            allow_subset,
+        )
+        .is_satisfied()
+}
+
+fn stage_has_network_shuffle(plan: &Arc<dyn ExecutionPlan>) -> bool {
+    let mut found = false;
+    let _ = plan.apply(|node| {
+        if node.is::<NetworkShuffleExec>() {
+            found = true;
+            return Ok(TreeNodeRecursion::Stop);
+        }
+        if node.is_network_boundary() {
+            return Ok(TreeNodeRecursion::Jump);
+        }
+        Ok(TreeNodeRecursion::Continue)
+    });
+    found
 }
 
 /// WARNING: every return statement in this function must funnel through
@@ -330,6 +414,16 @@ async fn _inject_network_boundaries(
         // A CrossJoin also collects its entire left side in every task. It is always safe to
         // broadcast (it emits only pair rows), so it is only restricted to a single task when
         // broadcasts are unavailable.
+        let mut task_count = TaskCountAnnotation::exact(NonZeroUsize::MIN, 0.0);
+        for processed_child in &processed_children {
+            task_count = task_count.merge(nb_ctx.task_count(processed_child)?)?
+        }
+        task_count
+    } else if requires_single_task(&plan, &processed_children) {
+        // DataFusion's single-partition shortcuts treat `partition_count == 1` as satisfying
+        // SinglePartition and KeyPartitioned/HashPartitioned without inserting a coalesce or
+        // shuffle. Cap such operators to one task so multi-task execution does not run separate
+        // global/keyed computations over arbitrary slices of a single-partition input.
         let mut task_count = TaskCountAnnotation::exact(NonZeroUsize::MIN, 0.0);
         for processed_child in &processed_children {
             task_count = task_count.merge(nb_ctx.task_count(processed_child)?)?

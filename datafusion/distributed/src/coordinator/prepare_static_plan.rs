@@ -4,10 +4,11 @@ use crate::coordinator::query_coordinator::QueryCoordinator;
 use crate::dynamic_filtering::{
     is_remote_dynamic_filtering_enabled, orphan_dynamic_filter_consumers,
 };
+use crate::execution_plans::{ChildrenIsolatorUnionExec, DistributedLeafExec};
 use crate::stage::RemoteStage;
 use crate::{NetworkBoundaryExt, Stage};
 use datafusion::common::tree_node::Transformed;
-use datafusion::common::{Result, exec_err};
+use datafusion::common::{Result, exec_err, internal_err};
 use datafusion::physical_plan::ExecutionPlan;
 use std::sync::Arc;
 
@@ -34,6 +35,7 @@ pub(super) async fn prepare_static_plan(
         let Stage::Local(stage) = plan.input_stage() else {
             return exec_err!("Input stage from network boundary was not in Local state");
         };
+        validate_stage_task_count(&stage.plan, stage.tasks)?;
         let dynamic_filter_anchors =
             if is_remote_dynamic_filtering_enabled(query_coordinator.session_config())? {
                 orphan_dynamic_filter_consumers(&stage.plan)?
@@ -68,4 +70,32 @@ pub(super) async fn prepare_static_plan(
     // If the plan was statically planned, the base plan is the same one that will be used for
     // visualization.
     PreparedPlan::try_new(prepared.await?.data, Arc::clone(base_plan))
+}
+
+/// Verifies once per stage that every [`DistributedLeafExec`] has one variant per task in its
+/// stage, turning a broken scale-up handler or planner contract into an explicit error instead of
+/// silently dropping tasks.
+fn validate_stage_task_count(plan: &Arc<dyn ExecutionPlan>, task_count: usize) -> Result<()> {
+    if plan.is_network_boundary() {
+        return Ok(());
+    }
+    if let Some(leaf) = plan.downcast_ref::<DistributedLeafExec>() {
+        if leaf.variants().len() != task_count {
+            return internal_err!(
+                "DistributedLeafExec has {} task variants, but stage expects {task_count} tasks",
+                leaf.variants().len()
+            );
+        }
+        return Ok(());
+    }
+    if let Some(ciu) = plan.downcast_ref::<ChildrenIsolatorUnionExec>() {
+        for (child, child_tasks) in ciu.children().into_iter().zip(ciu.child_task_counts()) {
+            validate_stage_task_count(child, child_tasks)?;
+        }
+        return Ok(());
+    }
+    for child in plan.children() {
+        validate_stage_task_count(child, task_count)?;
+    }
+    Ok(())
 }

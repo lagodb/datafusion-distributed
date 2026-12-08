@@ -183,6 +183,10 @@ impl ExecutionPlan for BroadcastExec {
         partition: usize,
         context: Arc<TaskContext>,
     ) -> Result<SendableRecordBatchStream> {
+        if self.consumer_task_count == 1 {
+            return self.input.execute(partition, context);
+        }
+
         let input_partition_count = self.input_partition_count();
         let real_partition = partition % input_partition_count;
         let consumer_task = partition / input_partition_count;

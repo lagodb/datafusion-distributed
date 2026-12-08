@@ -34,4 +34,5 @@ mod tpch_sorted_plans_test;
 mod udfs;
 mod window;
 mod work_unit_feed;
+mod worker_only_head;
 mod worker_plan_hook;

@@ -135,10 +135,10 @@ impl DistributedLeafExec {
 
     /// Declares that the coordinator cannot execute `original`, a placement hint for static
     /// distributed planning: when a plan it distributes keeps this leaf in the head stage, it
-    /// moves the head into a single-task worker stage, where the leaf runs as a task variant.
-    /// A plan left without network boundaries is returned undistributed, and the caller
-    /// decides how to run it. Planning with a dynamic task count does not read this hint, so
-    /// the coordinator can still execute `original` if the leaf stays in the head.
+    /// moves the head into a worker stage with its planned task count, where the leaf runs as a
+    /// task variant. A plan whose boundaries were all elided, or that never had one, is moved the
+    /// same way and so stays distributed. Planning with a dynamic task count does not read this
+    /// hint, so the coordinator can still execute `original` if the leaf stays in the head.
     pub fn with_worker_only_original(mut self) -> Self {
         self.coordinator_original = false;
         self
