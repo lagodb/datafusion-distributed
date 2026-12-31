@@ -186,7 +186,11 @@ pub(crate) fn isolate_stage_plan_state(
                 isolated.coordinator_original = leaf.coordinator_original;
                 return Ok(Transformed::yes(Arc::new(isolated)));
             }
-            if let Some(sort) = plan.downcast_ref::<SortExec>() {
+            // An operator that only delegates its downcast identity to a sort is not that sort.
+            // Rebuilding it as one would drop what it adds, so it resets itself below.
+            if plan.downcast_delegate().is_none()
+                && let Some(sort) = plan.downcast_ref::<SortExec>()
+            {
                 let mut new_sort = SortExec::new(sort.expr().clone(), Arc::clone(sort.input()))
                     .with_preserve_partitioning(sort.preserve_partitioning())
                     .with_fetch(sort.fetch());
